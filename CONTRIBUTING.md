@@ -80,15 +80,35 @@ Coverage floor:
 
 ## Release
 
-Releases follow [semantic versioning](https://semver.org/). Tag on `main` after
-phase completion. Tag format is `vMAJOR.MINOR.PATCH` (annotated, GPG-signed
-when possible). Each tag must:
+Releases follow [semantic versioning](https://semver.org/). Use an annotated
+`vMAJOR.MINOR.PATCH` tag and sign it when possible. Keep ordinary changes under
+`Unreleased` until preparing a versioned release. Branch and PR checks use
+the most recent published tag to validate the released snapshot, so routine
+development on `main` can continue between releases.
 
-1. Pass `make audit` on the tagged commit.
-2. Have a matching `## [MAJOR.MINOR.PATCH]` entry in `CHANGELOG.md`.
-3. Update `version` in `pyproject.toml` and `CITATION.cff` if they exist.
-4. Force-push the tag is forbidden; use `git tag -d` + recreate with a
-   `-fix.N` suffix if a serious error slips through.
+1. Prepare the versioned changelog entry and matching versions in
+   `pyproject.toml` and `CITATION.cff`. Merge the reviewed release commit into
+   `main`. Create the tag for that commit and push it to the canonical
+   repository.
+2. From a clean, full checkout of that tag, run
+   `python -m release.provenance --tag vX.Y.Z` with the release version and
+   run `make audit`. The peeled tag must
+   equal the checkout's commit, the changelog and package/citation versions
+   must match the tag, and the tagged commit must be reachable from the
+   canonical remote's `main`. Verify the tag identity against the tag
+   advertised by the canonical remote. Check the tagged audit before
+   publishing a GitHub release.
+3. Open a draft in GitHub Releases using the existing verified tag. Review
+   the release notes against the changelog and attach only reviewed artifacts
+   for that version. Keep demo, placeholder, and unmeasured status explicit.
+   Publish after the tagged audit passes and the draft is ready. A Git tag
+   and a published GitHub release are separate steps.
+4. Preserve published tags. Correct a released mistake with a new version
+   and tag, and link the correction in the release notes.
+
+CI validates tag pushes and GitHub release publications. The release-drafter
+configuration is a notes template. Publishing a GitHub release and uploading
+any Hugging Face or PyPI artifacts are manual steps.
 
 ## Phases
 

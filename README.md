@@ -143,11 +143,18 @@ written, the ITL row above stays `[NOT YET MEASURED]`.
 
 ## Testing
 
-309 tests collected (verified 2026-09-21). Full CPU-only run on Python 3.12:
-304 pass, 1 skip (the Qwen3 tokenizer test needs HF access), 2 fail. The 2
-failures are release-tag invariants: two docs commits landed on main after
-the v1.6.0 tag, so the tag no longer sits at the main tip. A new release tag
-resolves them.
+Run the CPU test suite with `python -m pytest -q`. Use a Git checkout
+with full history and tags for the release checks. The Qwen3 tokenizer test
+needs Hugging Face access and can skip when it is unavailable.
+
+Ordinary branch and PR checks use `python -m release.provenance`
+to verify the latest published version at its release tag. Development commits can follow that tag on `main`. A tagged
+release check verifies that the checkout is the exact commit named by the
+tag, that the version metadata agrees, and that the canonical remote
+advertises the same tag and contains its commit on `main`. Run
+`python -m release.provenance --tag vX.Y.Z` from a clean checkout of that
+tag, substituting the release version. See
+[Release policy](CONTRIBUTING.md#release).
 
 ## License
 
