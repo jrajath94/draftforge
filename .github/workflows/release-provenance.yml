@@ -1,0 +1,30 @@
+name: Release provenance
+on:
+  push:
+    tags: ['v*']
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      # The current verifier can validate an older tag whose tree predates it.
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          path: verifier
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          path: snapshot
+          fetch-depth: 0
+          fetch-tags: true
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install 'PyYAML>=6,<7'
+      - run: python verifier/release/provenance.py --repo snapshot

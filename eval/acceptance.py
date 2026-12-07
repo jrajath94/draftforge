@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import argparse
+import csv
 import json
 import sys
+from math import isfinite
 from pathlib import Path
 
 
@@ -36,34 +38,42 @@ def crossover_batch_size(
     return benefit / max(1e-6, saturation)
 
 
-def write_acceptance_grid(
-    rows: list[dict], out_path: Path
-) -> None:
-    """Write acceptance-grid CSV (domain x temperature x batch x acceptance).
+GRID_FIELDS = (
+    "domain",
+    "temperature",
+    "batch_size",
+    "mean_acceptance",
+    "eal",
+    "itl_ms",
+    "measurement_status",
+    "acceptance_status",
+    "source",
+    "mode",
+    "workload_id",
+    "target_revision",
+    "draft_revision",
+    "repeat_id",
+    "is_demo",
+    "runtime_revision",
+    "hardware_id",
+    "sampling_config",
+)
 
-    Row keys: domain, temperature, batch_size, mean_acceptance, eal, itl_ms
-    """
+
+def write_acceptance_grid(rows: list[dict], out_path: Path) -> None:
+    """Write source-tagged observations; missing numeric values become blank cells."""
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    with out_path.open("w", encoding="utf-8") as f:
-        f.write("domain,temperature,batch_size,mean_acceptance,eal,itl_ms\n")
-        for r in rows:
-            f.write(
-                f"{r['domain']},{r['temperature']},{r['batch_size']},"
-                f"{r['mean_acceptance']:.4f},{r['eal']:.4f},{r['itl_ms']:.3f}\n"
-            )
+    with out_path.open("w", encoding="utf-8", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=GRID_FIELDS, lineterminator="\n")
+        writer.writeheader()
+        writer.writerows(rows)
 
 
 def load_grid(path: Path) -> list[dict]:
-    """Reverse of write_acceptance_grid (lightweight CSV reader)."""
-    rows: list[dict] = []
     if not path.exists():
-        return rows
-    with path.open("r", encoding="utf-8") as f:
-        header = f.readline().strip().split(",")
-        for line in f:
-            parts = line.strip().split(",")
-            rows.append({k: parts[i] for i, k in enumerate(header)})
-    return rows
+        return []
+    with path.open("r", encoding="utf-8", newline="") as f:
+        return list(csv.DictReader(f))
 
 
 def json_dump(payload: dict, path: Path) -> None:
@@ -75,22 +85,24 @@ def json_dump(payload: dict, path: Path) -> None:
 # ---- Walk bench outputs into grid rows -------------------------------------
 
 
-def _coerce_float(v: object, default: float = 0.0) -> float:
-    """Best-effort float coercion. None / non-numeric -> default."""
+def finite_float(value: object) -> float | None:
+    if not isinstance(value, (int, float, str)) or isinstance(value, bool):
+        return None
     try:
-        return float(v)  # type: ignore[arg-type]
-    except (TypeError, ValueError):
-        return default
+        number = float(value)
+    except (ValueError, OverflowError):
+        return None
+    return number if isfinite(number) else None
 
 
-def _guess_domain(parts: list[str]) -> str | None:
+def _guess_domain(parts: tuple[str, ...]) -> str | None:
     for p in parts:
         if p in {"general", "finance", "code", "math"}:
             return p
     return None
 
 
-def _guess_temperature(parts: list[str]) -> float | None:
+def _guess_temperature(parts: tuple[str, ...]) -> float | None:
     for p in parts:
         if p.startswith("t") and len(p) > 1:
             try:
@@ -100,7 +112,7 @@ def _guess_temperature(parts: list[str]) -> float | None:
     return None
 
 
-def _guess_batch(parts: list[str]) -> int | None:
+def _guess_batch(parts: tuple[str, ...]) -> int | None:
     for p in parts:
         if p.startswith("b") and len(p) > 1:
             try:
@@ -111,68 +123,89 @@ def _guess_batch(parts: list[str]) -> int | None:
 
 
 def collect_rows_from_serve(results_root: Path) -> list[dict]:
-    """Walk results_root/serve/**.json and build acceptance-grid rows.
+    """Collect serving summaries without substituting missing measurements.
 
-    Each JSON is expected to be a vLLM `vllm bench latency` summary or an
-    equivalent runtime output. We accept a permissive shape:
-
-        {
-          "domain": "finance",            # optional, inferred from path
-          "temperature": 0.7,             # optional, inferred from path
-          "batch_size": 4,                # required-ish
-          "mean_acceptance": 0.71,        # optional - falls back to 0.5
-          "itl_ms": 35.2,                 # optional - falls back to 0.0
-          ...
-        }
-
-    Missing `mean_acceptance` defaults to 0.5 (clamped to [0, 0.99]) so we
-    never fabricate numbers: rows without a real value land at p=0.5 and
-    produce EAL=2.0. Callers MUST inspect `confidence` themselves.
+    A workload ID identifies the prompt set. Crossover analysis requires
+    matching runtime, hardware and sampling metadata across modes.
     """
     rows: list[dict] = []
     serve_root = results_root / "serve"
-    if not serve_root.is_dir():
-        return rows
-
-    for json_path in sorted(serve_root.rglob("*.json")):
+    for path in sorted(serve_root.rglob("*.json")):
+        source = path.relative_to(results_root).as_posix()
+        parts = path.relative_to(serve_root).parts
         try:
-            data = json.loads(json_path.read_text(encoding="utf-8"))
-        except (json.JSONDecodeError, OSError):
-            continue
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (ValueError, OSError):
+            data = None
         if not isinstance(data, dict):
+            rows.append({"source": source, "measurement_status": "invalid_source"})
             continue
 
-        rel = json_path.relative_to(serve_root).as_posix()
-        parts = rel.split("/")
+        temperature = finite_float(data.get("temperature", _guess_temperature(parts)))
+        batch = finite_float(data.get("batch_size", _guess_batch(parts)))
+        batch_size = int(batch) if batch is not None and batch > 0 and batch.is_integer() else None
+        acceptance = finite_float(data.get("mean_acceptance"))
+        itl = finite_float(data.get("itl_ms"))
+        demo_marker = data.get("is_demo")
+        is_demo = demo_marker if isinstance(demo_marker, bool) else None
+        sampling = data.get("sampling_config")
+        try:
+            sampling_config = (
+                json.dumps(sampling, sort_keys=True, separators=(",", ":"), allow_nan=False)
+                if isinstance(sampling, dict) and sampling
+                else None
+            )
+        except ValueError:
+            sampling_config = None
+        status = data.get("measurement_status", "measured")
+        if is_demo or data.get("error") or status != "measured":
+            itl_status = "demo" if is_demo else "unavailable"
+            itl = acceptance = None
+        elif "itl_ms" not in data or data["itl_ms"] is None:
+            itl_status = "missing"
+        elif itl is None or itl <= 0:
+            itl_status = "invalid"
+            itl = None
+        else:
+            itl_status = "measured"
 
-        domain = str(data.get("domain", _guess_domain(parts) or "unknown"))
-        # `... or default` collapses 0.0 to the default; use explicit None check
-        # so t0.0 path parts survive to float conversion.
-        guessed_temp = _guess_temperature(parts)
-        if guessed_temp is None:
-            guessed_temp = 0.7
-        temp = float(
-            data.get("temperature", guessed_temp)
-        )
-        guessed_bs = _guess_batch(parts)
-        if guessed_bs is None:
-            guessed_bs = 1
-        bs = int(
-            _coerce_float(data.get("batch_size", guessed_bs), 1.0)
-        )
-        mean_acc = max(
-            0.0, min(0.99, _coerce_float(data.get("mean_acceptance"), 0.5))
-        )
-        itl_ms = _coerce_float(data.get("itl_ms"), 0.0)
+        if is_demo or data.get("error") or status != "measured":
+            acceptance_status = "unavailable"
+        elif "mean_acceptance" not in data or data["mean_acceptance"] is None:
+            acceptance_status = "missing"
+        elif acceptance is None or not 0 <= acceptance <= 1:
+            acceptance_status = "invalid"
+            acceptance = None
+        else:
+            acceptance_status = "measured"
 
         rows.append(
             {
-                "domain": domain,
-                "temperature": temp,
-                "batch_size": bs,
-                "mean_acceptance": mean_acc,
-                "eal": expected_acceptance_length(mean_acc, horizon=4),
-                "itl_ms": itl_ms,
+                "domain": data.get("domain", _guess_domain(parts)),
+                "temperature": temperature,
+                "batch_size": batch_size,
+                "mean_acceptance": acceptance,
+                "eal": expected_acceptance_length(acceptance, horizon=4)
+                if acceptance is not None
+                else None,
+                "itl_ms": itl,
+                "measurement_status": itl_status,
+                "acceptance_status": acceptance_status,
+                "source": source,
+                "is_demo": is_demo,
+                "sampling_config": sampling_config,
+                **{
+                    key: data.get(key)
+                    for key in (
+                        "mode",
+                        "workload_id",
+                        "target_revision",
+                        "draft_revision",
+                        "repeat_id",
+                        "runtime_revision",
+                        "hardware_id",
+                    )
+                },
             }
         )
     return rows
@@ -192,7 +225,7 @@ def main(results_root: Path, out: Path) -> int:
     write_acceptance_grid(rows, out)
     if not rows:
         print(
-            f"[eval.acceptance] no serve JSONs under {results_root/'serve'}; "
+            f"[eval.acceptance] no serve JSONs under {results_root / 'serve'}; "
             f"wrote empty grid to {out}",
             file=sys.stderr,
         )

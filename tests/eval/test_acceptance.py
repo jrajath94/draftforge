@@ -115,7 +115,7 @@ def test_write_and_load_grid_roundtrip(tmp_path: Path) -> None:
     assert len(loaded) == 2
     assert loaded[0]["domain"] == "finance"
     assert loaded[0]["batch_size"] == "4"
-    assert loaded[1]["eal"] == "3.4500"  # writer uses :.4f
+    assert loaded[1]["eal"] == "3.45"
 
 
 def test_load_grid_missing_file(tmp_path: Path) -> None:
@@ -243,3 +243,22 @@ def test_cli_missing_results_root_exits_nonzero(tmp_path: Path) -> None:
     )
     assert proc.returncode != 0
     assert "--results-root" in proc.stderr or "required" in proc.stderr
+
+
+def test_collector_preserves_missing_invalid_and_explicit_zero(tmp_path: Path) -> None:
+    from eval.acceptance import collect_rows_from_serve
+
+    serve = tmp_path / "serve"
+    serve.mkdir()
+    (serve / "1.json").write_text("{}")
+    (serve / "2.json").write_text('{"itl_ms": "NaN", "mean_acceptance": 0}')
+    (serve / "3.json").write_text("malformed")
+    missing, invalid, corrupt = collect_rows_from_serve(tmp_path)
+    assert missing["itl_ms"] is None
+    assert missing["mean_acceptance"] is None
+    assert missing["measurement_status"] == missing["acceptance_status"] == "missing"
+    assert invalid["itl_ms"] is None
+    assert invalid["measurement_status"] == "invalid"
+    assert invalid["mean_acceptance"] == 0
+    assert invalid["acceptance_status"] == "measured"
+    assert corrupt == {"source": "serve/3.json", "measurement_status": "invalid_source"}

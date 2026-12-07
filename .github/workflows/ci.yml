@@ -3,6 +3,7 @@ name: ci
 on:
   push:
     branches: [main]
+    tags: ['v*']
   pull_request:
     branches: [main]
 
@@ -21,7 +22,7 @@ jobs:
 
     steps:
       # Full history + tags: the release-provenance suite asserts against
-      # `git tag` and `git rev-list <tag>..HEAD` — a shallow, tagless
+      # the published tag object and its ancestry on main; a shallow, tagless
       # checkout fails those tests even when the repo state is correct.
       - uses: actions/checkout@v4
         with:

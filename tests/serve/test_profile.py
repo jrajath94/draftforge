@@ -12,41 +12,20 @@ from pathlib import Path
 from unittest import mock
 
 from serve.profile import (
-    BINDING_RULES,
     classify_binding,
     nsys_analyze_hint,
     nsys_run,
 )
 
-# ---- classify_binding: regime classification table ----------------------
 
-
-def test_classify_binding_draft_bound_regime() -> None:
-    """draft_pct >= 0.60 → 'draft-bound'."""
-    assert classify_binding(0.60) == "draft-bound"
-    assert classify_binding(0.75) == "draft-bound"
-    assert classify_binding(1.0) == "draft-bound"
-
-
-def test_classify_binding_balanced_regime() -> None:
-    """0.30 <= draft_pct < 0.60 → 'balanced'."""
-    assert classify_binding(0.30) == "balanced"
-    assert classify_binding(0.45) == "balanced"
-    # upper bound is exclusive: 0.60 is draft-bound, not balanced
-    assert classify_binding(0.59) == "balanced"
-
-
-def test_classify_binding_verify_bound_regime() -> None:
-    """draft_pct < 0.30 → 'verify-bound'."""
-    assert classify_binding(0.0) == "verify-bound"
-    assert classify_binding(0.15) == "verify-bound"
-    # 0.30 is balanced, not verify-bound
-    assert classify_binding(0.29) == "verify-bound"
-
-
-def test_binding_rules_table_is_complete() -> None:
-    """BINDING_RULES must cover all three regimes (no drift)."""
-    assert set(BINDING_RULES.keys()) == {"draft-bound", "verify-bound", "balanced"}
+def test_classify_binding_requires_all_measured_shares() -> None:
+    assert classify_binding(0.2) == "unknown"
+    assert classify_binding(0.2, 0.2, 0.6) == "unknown"
+    assert classify_binding(0.2, 0.2, 0.2) == "unknown"
+    assert classify_binding(0.2, 0.7, float("nan")) == "unknown"
+    assert classify_binding(0.2, 0.7, 0.1) == "verify-bound"
+    assert classify_binding(0.6, 0.3, 0.1) == "draft-bound"
+    assert classify_binding(0.4, 0.45, 0.15) == "balanced"
 
 
 # ---- nsys_analyze_hint: composition --------------------------------------
