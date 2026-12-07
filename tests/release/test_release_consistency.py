@@ -31,17 +31,31 @@ def _read_pyproject_version() -> str:
     return match.group(1)
 
 
-def _read_changelog_latest() -> str:
-    text = CHANGELOG.read_text(encoding="utf-8")
+def _read_changelog_latest(path: Path = CHANGELOG) -> str:
+    text = path.read_text(encoding="utf-8")
     # Latest released version: highest ``## [X.Y.Z]`` heading in CHANGELOG.md.
     # ``[Unreleased]`` is excluded because it has no version. Document order
     # is irrelevant — we compare by SemVer tuple so a retroactive v1.4.0
     # appended below v1.3.0 is still recognised as latest.
     matches = re.findall(
-        r"^##\s+\[(\d+\.\d+\.\d+)\]\s+—", text, flags=re.MULTILINE,
+        r"^##[ \t]+\[(\d+\.\d+\.\d+)\][ \t]+[-—][ \t]+", text, flags=re.MULTILINE,
     )
     assert matches, "CHANGELOG.md has no `## [X.Y.Z]` release entries"
     return max(matches, key=lambda v: tuple(int(part) for part in v.split(".")))
+
+
+def test_release_heading_separators(tmp_path: Path) -> None:
+    changelog = tmp_path / "CHANGELOG.md"
+    for separator in ("-", "—"):
+        changelog.write_text(
+            f"## [1.10.0] {separator} 2026-07-18\n"
+            "## [1.9.0] - 2026-07-12\n"
+            "## [Unreleased]\n"
+            "An inline [3.0.0] - example\n"
+            "### [4.0.0] - nested heading\n",
+            encoding="utf-8",
+        )
+        assert _read_changelog_latest(changelog) == "1.10.0"
 
 
 def _latest_git_tag() -> str:
