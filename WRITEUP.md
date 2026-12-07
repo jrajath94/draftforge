@@ -116,9 +116,10 @@ Measure acceptance length under varying conditions:
 
 **Geometric model.** Expected acceptance length under independent per-token acceptance probability `p` and horizon `H` is `E[c] = 1 / (1 - p)`, capped at `H`. The model in `eval/acceptance.py:expected_acceptance_length` is the closed-form geometric mean; it returns 1.0 at `p=0` (no acceptance), `H` at `p=1` (every draft accepted).
 
-**Crossover model.** `eval/acceptance.py:crossover_batch_size(baseline_itl, spec_itl, decode_sat_itl)` returns the batch size at which speculative ITL meets baseline ITL under the linear decode-saturation model. Returns `1.0` when speculation wins unconditionally, `inf` when it loses unconditionally, `0.0` on bad inputs.
-
-**Crossover point (B\*):** batch size at which speculative ITL meets baseline ITL, derived via linear interpolation of the decode-saturation model in `eval/acceptance.py:crossover_batch_size`.
+**Observed crossover.** The analyzer pairs baseline and speculative ITL by
+workload, runtime, hardware, sampling, batch and repeat. It reports observed
+intervals from a strictly faster batch to a later strictly slower batch.
+The serving grid currently has no observations.
 
 | Domain   | Temperature | B\*             | Interpretation         |
 |----------|-------------|-----------------|------------------------|
@@ -243,7 +244,7 @@ The crossover point `B*` is where decode GPU utilization saturates. At `batch_si
 2. **Finance domain is mixed:** Training data is 64% general / 36% finance. True domain isolation (finance-only training) is future work and would require a larger finance corpus (current slice is 10K examples).
 3. **Nsight profiling:** `[OR: traces were collected and show... / traces were not collected because the pod image lacks nsys; end-to-end ITL is the only timing signal.]` Nsight traces are gold for pinpointing draft-bound vs. verify-bound regimes; the `scripts/run_nsight.sh` wrapper is shipped but not exercised at v1.0.
 4. **No cross-model draft:** Did not explore using a smaller model (e.g., Qwen3-1.7B) as draft. Single-model EAGLE-3 (same backbone, smaller head) is the focus.
-5. **Single accelerator:** H100 NVL 94GB, bf16. A100 (bf16/fp16) and MI300 (bf16) may show different crossover points; the linear `crossover_batch_size` model extrapolates but is not validated on other hardware.
+5. **Single accelerator:** H100 NVL 94GB, bf16. A100 (bf16/fp16) and MI300 (bf16) may show different crossover points; each hardware configuration requires a separate matched comparison.
 6. **Acceptance measured on held-out test set only:** Production traffic (mixed-domain, longer contexts) may differ. The acceptance grid is calibrated on prompts up to 4096 tokens.
 7. **v1.0 ships no trained weights:** The codebase is complete but the timing tables are `[NOT YET MEASURED]`. The `release/head.placeholder.safetensors` file is a deliberate 164-byte placeholder that `scripts/upload_hf.sh` refuses to upload (size guard at 1 MiB).
 
@@ -464,7 +465,7 @@ bash scripts/upload_hf.sh \
 - `ablate/run_ablation.sh` - orchestrator for 4 presets × ≥3 seeds.
 - `serve/integrate.py` - vLLM + SGLang invocation builders.
 - `serve/bench.py` - command builders for `vllm bench latency` + `sglang.bench_one_batch`.
-- `eval/acceptance.py` - geometric EAL + `crossover_batch_size` model + serve JSON walker.
+- `eval/acceptance.py` - geometric EAL and serving JSON collector.
 - `eval/crossover_analysis.py` - per-key B\* report generator.
 - `eval/plot.py` - ITL reduction bar chart + acceptance curves.
 - `release/aggregate.py` - results → `manifest.json` (HF upload manifest).

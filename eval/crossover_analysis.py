@@ -1,140 +1,148 @@
-"""Batch-size crossover analysis: locate the threshold where spec-decode
-stopped helping (speculation overhead meets verify savings).
-
-CLI:
-    python -m eval.crossover_analysis \\
-      --grid results/acceptance_grid.csv \\
-      --out results/crossover_analysis.md
-
-Input CSV schema (matches eval.acceptance.write_acceptance_grid):
-    domain, temperature, batch_size, mean_acceptance, eal, itl_ms
-
-Output: a Markdown report with the crossover point per (domain,
-temperature), plus interpretation. Plots can be added with eval.plot
-but the report is the canonical artifact for the writeup.
-
-This is a CPU-only analyser. Numbers are derived verbatim from the
-acceptance grid emitted by `python -m eval.acceptance` — no fabrication.
-"""
+"""Report observed ITL crossovers on paired baseline and speculative runs."""
 
 from __future__ import annotations
 
 import argparse
+import json
 import sys
+from collections import Counter, defaultdict
 from pathlib import Path
+from statistics import mean
 
-from eval.acceptance import crossover_batch_size, load_grid
-
-
-def _co_str(co: float) -> str:
-    if co == float("inf"):
-        return "∞"
-    if co == 0.0:
-        return "N/A"
-    return f"{co:.1f}"
+from eval.acceptance import finite_float, load_grid
 
 
 def analyze_crossover(grid_path: Path, out_path: Path) -> dict[str, object]:
-    """Read the acceptance grid and emit the markdown crossover report.
+    """Compare measured modes by workload, target, batch and repeat.
 
-    Returns a dict with the rows used + computed crossovers so callers
-    (tests, notebooks) can inspect without re-parsing the markdown.
+    Each workload and target uses one speculative draft revision. A
+    crossover denotes a move from strictly faster speculation to strictly
+    slower speculation across observed batches. Ties bound neither side.
     """
-    rows = load_grid(grid_path)
-    if not rows:
+    if not grid_path.exists():
         raise ValueError(f"acceptance grid empty or not found: {grid_path}")
-
-    # group by (domain, temperature); per-key, list of {batch_size, itl_ms}
-    grouped: dict[tuple[str, str], list[tuple[int, float]]] = {}
-    crossovers: dict[tuple[str, str], float] = {}
-    details: dict[tuple[str, str], dict[str, float]] = {}
+    rows = load_grid(grid_path)
+    groups: dict[tuple[str, ...], dict[tuple[int, str, str], tuple[float, str | None]]] = (
+        defaultdict(dict)
+    )
+    excluded: Counter[str] = Counter()
     for row in rows:
+        mode = row.get("mode")
+        temperature = finite_float(row.get("temperature"))
         try:
-            domain = str(row["domain"])
-            temp = str(row["temperature"])
-            bs = int(float(row["batch_size"]))
-            itl = float(row["itl_ms"])
-        except (KeyError, ValueError):
-            continue
-        grouped.setdefault((domain, temp), []).append((bs, itl))
-
-    # per-key: compute baseline (smallest batch), spec saturation (largest batch)
-    for key, entries in grouped.items():
-        entries.sort(key=lambda e: e[0])
-        baseline_itl = entries[0][1]            # smallest batch = baseline
-        saturation_itl = entries[-1][1]         # largest batch = decode saturation
-        # crude: any middle batch serves as the "spec" representative
-        spec_itl = entries[len(entries) // 2][1]
-        co = crossover_batch_size(baseline_itl, spec_itl, saturation_itl)
-        crossovers[key] = co
-        details[key] = {
-            "baseline_itl_ms": baseline_itl,
-            "saturation_itl_ms": saturation_itl,
-            "spec_itl_ms": spec_itl,
-        }
-
-    # write markdown report
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    with out_path.open("w", encoding="utf-8") as f:
-        f.write("# Batch-Size Crossover Analysis\n\n")
-        f.write(
-            "Where speculative decoding stops helping: the batch size at "
-            "which spec-decode overhead meets the verify-side benefit. "
-            "Derived from `results/acceptance_grid.csv`.\n\n"
-        )
-        f.write("## Crossover Points\n\n")
-        f.write(
-            "| Domain | Temperature | Crossover Batch | ITL @ b=1 (ms) | "
-            "ITL @ largest batch (ms) |\n"
-        )
-        f.write("|--------|-------------|-----------------|----------------|----------------|\n")
-        for key in sorted(crossovers.keys()):
-            domain, temp = key
-            co = crossovers[key]
-            base_ms = details[key]["baseline_itl_ms"]
-            sat_ms = details[key]["saturation_itl_ms"]
-            f.write(
-                f"| {domain} | {temp} | {_co_str(co)} | "
-                f"{base_ms:.2f} | {sat_ms:.2f} |\n"
+            sampling = json.loads(row.get("sampling_config") or "null")
+            sampling_config = (
+                json.dumps(sampling, sort_keys=True, separators=(",", ":"), allow_nan=False)
+                if isinstance(sampling, dict) and sampling
+                else None
             )
-
-        f.write("\n## Interpretation\n\n")
-        f.write("- **Crossover < 4**: speculation stops helping very early -- useful only for batch size <= 2.\n")
-        f.write("- **4 <= Crossover < 16**: beneficial for batch size 1-8; diminishing returns above.\n")
-        f.write("- **Crossover >= 16**: speculation remains useful at all tested batch sizes.\n")
-        f.write("- **Crossover = infinity**: spec ITL never meets baseline; speculation always helps.\n")
-        f.write("- **Crossover = N/A**: degenerate inputs (zero ITL).\n\n")
-
-        f.write("## Notes\n\n")
-        f.write(
-            "- Crossover derived from `crossover_batch_size(baseline, spec, saturation)` "
-            "in `eval/acceptance.py`; linear model `spec_itl(B) = base*(1-a) + saturation*a`, "
-            "`a = min(1, B/B0)`.\n"
+        except ValueError:
+            sampling_config = None
+        workload: tuple[str, ...] = (
+            row.get("domain") or "",
+            str(temperature) if temperature is not None else "",
+            row.get("workload_id") or "",
+            row.get("target_revision") or "",
+            row.get("runtime_revision") or "",
+            row.get("hardware_id") or "",
+            sampling_config or "",
         )
-        f.write(
-            "- Numbers are CPU-only derivations from the acceptance grid. Do **not** "
-            "report crossovers without the corresponding `acceptance_grid.csv` artifact.\n"
+        batch = finite_float(row.get("batch_size"))
+        itl = finite_float(row.get("itl_ms"))
+        repeat = row.get("repeat_id")
+        if (
+            row.get("measurement_status") != "measured"
+            or str(row.get("is_demo") or "").strip().lower() != "false"
+            or mode not in {"baseline", "speculative"}
+            or not all(part and part.strip() for part in workload)
+            or batch is None
+            or not batch.is_integer()
+            or batch <= 0
+            or itl is None
+            or itl <= 0
+            or not repeat
+            or not row.get("source")
+            or (mode == "speculative" and not row.get("draft_revision"))
+        ):
+            excluded["unavailable_or_unidentified"] += 1
+            continue
+        key = (int(batch), repeat, mode)
+        if key in groups[workload]:
+            raise ValueError(f"duplicate observation for {workload}, {key}")
+        groups[workload][key] = (itl, row.get("draft_revision"))
+
+    report = [
+        "# Batch-Size Crossover Analysis",
+        "",
+        "Deltas are speculative minus baseline ITL, averaged over matched repeats at each batch.",
+        "An observed interval spans a strictly faster batch and a later strictly slower batch.",
+        "",
+    ]
+    crossovers = {}
+    for workload, observations in sorted(groups.items()):
+        revisions = {
+            revision for (*_, mode), (_, revision) in observations.items() if mode == "speculative"
+        }
+        if len(revisions) > 1:
+            raise ValueError(f"multiple speculative revisions for {workload}")
+        deltas = defaultdict(list)
+        for (batch, repeat, mode), (itl, _) in observations.items():
+            opposite = "speculative" if mode == "baseline" else "baseline"
+            paired = observations.get((batch, repeat, opposite))
+            if paired is None:
+                excluded["unmatched"] += 1
+            elif mode == "speculative":
+                deltas[batch].append(itl - paired[0])
+        report.extend(
+            [
+                "## " + " / ".join(workload),
+                "",
+                "| Batch | Matched repeats | Mean ITL delta (ms) |",
+                "|---:|---:|---:|",
+            ]
+        )
+        intervals = []
+        last_faster = None
+        for batch, values in sorted(deltas.items()):
+            delta = mean(values)
+            report.append(f"| {batch} | {len(values)} | {delta:+.3f} |")
+            if delta < 0:
+                last_faster = batch
+            elif delta > 0 and last_faster is not None:
+                intervals.append((last_faster, batch))
+                last_faster = None
+        crossovers["|".join(workload)] = intervals
+        report.extend(
+            [
+                "",
+                f"Observed crossing intervals: {intervals}."
+                if intervals
+                else "No observed crossing.",
+                "",
+            ]
         )
 
+    if not groups:
+        report.extend(["No eligible matched observations.", ""])
+    report.append(
+        f"Input rows: {len(rows)}. Unavailable or unidentified: {excluded['unavailable_or_unidentified']}. "
+        f"Unmatched observations: {excluded['unmatched']}."
+    )
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text("\n".join(report) + "\n", encoding="utf-8")
     print(f"[crossover] report written to {out_path}")
-    return {"crossovers": {f"{d}|{t}": co for (d, t), co in crossovers.items()}}
+    return {"crossovers": crossovers, "excluded": dict(excluded)}
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Batch-size crossover analysis")
-    ap.add_argument("--grid", type=Path, required=True, help="Acceptance grid CSV")
-    ap.add_argument(
-        "--out",
-        type=Path,
-        default=Path("results/crossover_analysis.md"),
-        help="Output Markdown report path",
-    )
-    args = ap.parse_args()
-
+    parser = argparse.ArgumentParser(description="Batch-size crossover analysis")
+    parser.add_argument("--grid", type=Path, required=True, help="Acceptance grid CSV")
+    parser.add_argument("--out", type=Path, default=Path("results/crossover_analysis.md"))
+    args = parser.parse_args()
     try:
         analyze_crossover(args.grid, args.out)
-    except Exception as e:  # surface error to caller, non-zero exit
-        print(f"[crossover] error: {e}", file=sys.stderr)
+    except (OSError, ValueError) as exc:
+        print(f"[crossover] error: {exc}", file=sys.stderr)
         return 1
     return 0
 

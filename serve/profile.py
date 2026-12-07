@@ -11,51 +11,33 @@ Usage:
 
 This file wraps the nsys invocation so the bench script stays portable.
 
-Addendum 5: kernel-attribution rules (BINDING_RULES below) map the
-percentage of loop time spent in draft vs verify kernels to one of
-three regimes. The exact thresholds depend on vLLM version and compute
-capability — call `classify_binding()` and compare against measured
-percentages, do not hard-code the regime assignment.
+The classifier expects an exclusive timing partition of one loop.
 """
 
 from __future__ import annotations
 
 import subprocess
+from math import isclose, isfinite
 from pathlib import Path
 
-# Addendum 5 — kernel attribution table.
-# Maps the % of loop time spent in the DRAFT kernel to a binding regime.
-# Thresholds are empirical defaults; tune after first GPU run.
-#
-#   regime          | draft %   | verify % | remediation
-#   ----------------|-----------|----------|----------------------------
-#   draft-bound     | > 60%     | < 30%    | quantize/distill draft head
-#   verify-bound    | < 30%     | > 60%    | improve acceptance rate
-#   balanced        | else      | else     | no change; track over time
-#
-# Verify percentage = 100 - draft% - other_overhead. "other_overhead"
-# covers KV-cache memory copies, tokenizer/detokenizer, and scheduler
-# waits, so the three numbers need not sum to 100.
-BINDING_RULES: dict[str, tuple[float, float]] = {
-    "draft-bound": (0.60, 1.01),   # draft_pct >= 0.60
-    "verify-bound": (-0.01, 0.30), # verify_pct > 0.60 → draft < 0.30
-    "balanced": (0.30, 0.60),      # 0.30 <= draft < 0.60
-}
 
-
-def classify_binding(draft_pct: float) -> str:
-    """Classify the loop-time regime from the draft kernel's share.
-
-    Args:
-        draft_pct: fraction of loop time in the draft forward pass (0.0-1.0).
-
-    Returns:
-        One of "draft-bound" | "verify-bound" | "balanced".
-    """
-    if draft_pct >= BINDING_RULES["draft-bound"][0]:
+def classify_binding(
+    draft_pct: float, verify_pct: float | None = None, other_pct: float | None = None
+) -> str:
+    """Classify measured shares of one loop, including unclassified overhead."""
+    if verify_pct is None or other_pct is None:
+        return "unknown"
+    shares = (draft_pct, verify_pct, other_pct)
+    if any(not isfinite(share) or not 0 <= share <= 1 for share in shares):
+        return "unknown"
+    if not isclose(sum(shares), 1.0, abs_tol=1e-6):
+        return "unknown"
+    if draft_pct >= 0.60:
         return "draft-bound"
-    if draft_pct < BINDING_RULES["balanced"][0]:
+    if verify_pct >= 0.60:
         return "verify-bound"
+    if other_pct >= max(draft_pct, verify_pct):
+        return "unknown"
     return "balanced"
 
 
@@ -81,6 +63,4 @@ def nsys_run(
 
 def nsys_analyze_hint(report_path: Path) -> str:
     """Suggest nsys stats command for the top kernels."""
-    return (
-        f"nsys stats --report cuda_gpu_kern_sum,gputrace {report_path}.nsys-rep"
-    )
+    return f"nsys stats --report cuda_gpu_kern_sum,gputrace {report_path}.nsys-rep"

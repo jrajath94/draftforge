@@ -11,7 +11,7 @@ written. Everything below is training and acceptance evidence only.
 
 ## What it is
 
-Speculative decoding cuts inter-token latency with a draft-and-verify loop: a
+Speculative decoding can reduce inter-token latency. A
 small draft head proposes several tokens, the target model verifies them in
 one forward pass, and accepted tokens skip full forward passes. EAGLE-3 trains
 a draft head that taps hidden states at three depths of the target model
@@ -29,10 +29,10 @@ The pipeline covers, end to end:
    `ablate/configs.py` but have not run yet.
 4. **Integration** - vLLM `--speculative-config eagle3` and SGLang
    `--speculative-algorithm` invocation paths, plus a profile stage.
-5. **Acceptance analysis** - code for a grid over domain x temperature x
-   batch size, plus a crossover analysis that finds where speculation stops
-   paying. The committed grid is still empty, so the crossover stays
-   [NOT YET MEASURED].
+5. **Acceptance analysis** - a grid that records missing values and source
+   metadata, plus a crossover analysis using matched baseline and speculative
+   ITL at the same workload, batch and repeat. The committed serving grid
+   is empty. Crossover remains [NOT YET MEASURED].
 6. **Release** - aggregates every measured number into a manifest, renders a
    HuggingFace model card from it.
 
@@ -59,8 +59,9 @@ computing anything from these CSVs.
 
 The agreement number is a direct measurement
 (`python -m eval.measure_acceptance`): position-wise draft-vs-target token
-agreement over teacher-forced held-out contexts. It upper-bounds
-greedy-verification acceptance and feeds the geometric acceptance model.
+agreement over teacher-forced held-out contexts. The geometric estimate uses
+that agreement as an input. Actual speculative acceptance requires a serving
+run with the adapted checkpoint.
 
 | Metric | Status |
 | --- | --- |
@@ -68,7 +69,43 @@ greedy-verification acceptance and feeds the geometric acceptance model.
 | Batch-size crossover point | **[NOT YET MEASURED]** - depends on serving-stack ITL |
 | Domain shift (general vs finance) | **[NOT YET MEASURED]** - per-domain split of the agreement eval |
 
-No fabricated numbers. Unmeasured cells say so.
+The analyzer excludes unmeasured, unmatched and demo rows and reports their
+counts. Each comparison requires the same prompt set, runtime revision,
+hardware identity and sampling configuration. A reported crossover interval
+requires a faster observed batch followed by a slower observed batch.
+
+## Serving comparison inputs
+
+Place one summary per mode, batch and repeat under `results/serve/`. Add
+the following fields during benchmark export. The engine's native timing
+JSON does not supply this comparison metadata.
+
+```json
+{
+  "domain": "finance",
+  "temperature": 0.0,
+  "batch_size": 4,
+  "mode": "speculative",
+  "workload_id": "immutable-prompt-set-id",
+  "target_revision": "target-checkpoint-revision",
+  "draft_revision": "draft-checkpoint-revision",
+  "repeat_id": "1",
+  "runtime_revision": "serving-engine-version-and-common-config-id",
+  "hardware_id": "accelerator-and-topology-id",
+  "sampling_config": {"top_p": 1.0, "max_tokens": 128},
+  "measurement_status": "measured",
+  "is_demo": false,
+  "itl_ms": null,
+  "mean_acceptance": null
+}
+```
+
+Use the actual measured ITL and, when available, speculative acceptance.
+A baseline uses `"mode": "baseline"` with no draft revision and no
+speculative acceptance. Temperature, workload, target revision, runtime,
+hardware, sampling, batch and repeat must match between modes. The collector
+records the relative source path for each row. A null ITL or an absent
+`is_demo` marker makes that row ineligible to establish a crossover.
 
 ## The GPU run log
 
